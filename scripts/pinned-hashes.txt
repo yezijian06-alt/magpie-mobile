@@ -1,0 +1,10 @@
+# 打包进 APK 的二进制固定哈希（构建时校验）。
+#
+# 为什么要有这个文件：内核和 bun 都是「会以 App 身份执行」的二进制，
+# 靠本地文件信任不够 —— 盘上的文件被悄悄换掉时，构建脚本应该直接失败，
+# 而不是打出一个被动过手脚的包（S17）。
+#
+# 更新方法：确认新二进制来源可信后，改这里的值并一起提交。
+18eca4967760824c18e501b6098771b9d990ec72ce86a284d820069b8cc8846a  app/src/main/assets/bin/magpie.bin
+67c35d889c22f516bb726213541fdbf182b081ec3380210f591d0f979aba7079  app/src/main/assets/bin/magpie-bun.bin
+412c5e4f3c3bdeb27ff94079e8c24178949da2795cf083eca345e7550a1dedc5  bun

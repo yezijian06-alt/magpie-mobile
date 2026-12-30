@@ -1,0 +1,184 @@
+package com.magpie.android;
+
+import android.app.Activity;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import org.json.JSONObject;
+
+/**
+ * 页面内「上下文窗口」展开器（照网页版）：折叠态一行，点开就在页面流里铺开
+ * {@link CtxSheet#content}，不是弹窗。折叠状态用 {@link Collapse} 持久化，key 用 route id。
+ */
+final class CtxInline {
+
+    private CtxInline() {
+    }
+
+    static View inline(final Activity act, final Ui ui, final JSONObject route) {
+        JSONObject prompt = NativeData.obj(route, "prompt");
+        final int window = prompt == null ? 0 : NativeData.num(prompt, "window");
+        final int tokens = prompt == null ? 0 : NativeData.num(prompt, "tokens");
+        final boolean has = prompt != null && window > 0;
+        final long id = route == null ? 0 : route.optLong("id", 0);
+        final String key = "ctx:" + id;
+        final boolean exp = has && Collapse.expanded(act, key, false);
+
+        LinearLayout box = ui.column();
+        box.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout header = new LinearLayout(act);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
+        if (ui.polished) {
+            box.setBackground(ui.round(ui.polishedInset(), 12f));
+            LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            boxLp.topMargin = ui.dp(8);
+            box.setLayoutParams(boxLp);
+            header.setPadding(ui.dp(11), ui.dp(9), ui.dp(11), ui.dp(8));
+            header.setBackground(null);
+        } else {
+            GradientDrawable hbg = ui.roundStroke(ui.col(M3.SURFACE_CONTAINER_LOW), 12,
+                    ui.col(M3.OUTLINE_VARIANT), 1f);
+            ui.clickable(header, hbg);
+        }
+
+        final TextView arrow = ui.text(exp ? "\u25BE" : "\u25B8", Ui.SP_BODY, M3.ON_SURFACE_VARIANT, false);
+        arrow.setPadding(0, 0, ui.dp(8), 0);
+        header.addView(arrow);
+
+        TextView title = ui.text("上下文窗口", Ui.SP_BODY, M3.ON_SURFACE, true);
+        header.addView(title);
+
+        String summary;
+        if (!has) {
+            summary = "无记录";
+        } else {
+            int pct = Math.round(tokens * 100f / window);
+            summary = NativeData.tokens(tokens) + " / " + NativeData.tokens(window) + " · " + pct + "%";
+        }
+        TextView sum = ui.text(summary, Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        sum.setSingleLine(true);
+        sum.setGravity(Gravity.END);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        slp.leftMargin = ui.dp(8);
+        header.addView(sum, slp);
+
+        View barView = null;
+        if (ui.polished) {
+            if (has) {
+                LinearLayout track = new LinearLayout(act);
+                track.setOrientation(LinearLayout.HORIZONTAL);
+                track.setBackground(ui.round(M3.dark(act) ? 0xFF2A3448 : 0xFFEDF1F7, 999f));
+                int pct = Math.max(0, Math.min(100, Math.round(tokens * 100f / window)));
+                View fill = new View(act);
+                fill.setBackground(ui.round(ui.col(M3.PRIMARY), 999f));
+                track.addView(fill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, pct / 100f));
+                View rest = new View(act);
+                track.addView(rest, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (100 - pct) / 100f));
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(5));
+                blp.leftMargin = ui.dp(11);
+                blp.rightMargin = ui.dp(11);
+                blp.bottomMargin = ui.dp(10);
+                track.setLayoutParams(blp);
+                barView = track;
+            }
+        } else {
+            if (has) {
+                header.addView(miniBar(ui, window > 0 ? Math.max(0, Math.min(100,
+                        Math.round(tokens * 100f / window))) : 0),
+                        new LinearLayout.LayoutParams(ui.dp(56), ui.dp(6)));
+            }
+            boolean live = !NativeData.flag(route, "done") && has;
+            View dot = new View(act);
+            GradientDrawable dd = new GradientDrawable();
+            dd.setShape(GradientDrawable.OVAL);
+            dd.setColor(ui.col(live ? M3.TERTIARY : M3.OUTLINE_VARIANT));
+            dot.setBackground(dd);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ui.dp(8), ui.dp(8));
+            dlp.leftMargin = ui.dp(8);
+            header.addView(dot, dlp);
+        }
+
+        box.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (barView != null) {
+            box.addView(barView);
+        }
+
+        final LinearLayout body = ui.column();
+        body.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.setVisibility(exp ? View.VISIBLE : View.GONE);
+        box.addView(body, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (has) {
+            if (exp) {
+                fillBody(act, ui, route, body,lp0(act,ui));
+            }
+            final JSONObject routeRef = route;
+            View.OnClickListener toggleClick = v -> {
+                boolean now = body.getVisibility() != View.VISIBLE;
+                if (now) {
+                    fillBody(act, ui, routeRef, body, 0);
+                    body.setVisibility(View.VISIBLE);
+                    arrow.setText(I18n.t("\u25BE"));
+                } else {
+                    body.setVisibility(View.GONE);
+                    arrow.setText(I18n.t("\u25B8"));
+                }
+                Collapse.setExpanded(act, key, now);
+            };
+            header.setOnClickListener(toggleClick);
+            if (barView != null) {
+                barView.setOnClickListener(toggleClick);
+            }
+        }
+        // 长按标题 → 弹窗看全文（弹窗版保留）
+        header.setOnLongClickListener(v -> {
+            CtxSheet.show(act, ui, route);
+            return true;
+        });
+        return box;
+    }
+
+    private static int lp0(Activity act, Ui ui) {
+        return 0;
+    }
+
+    private static void fillBody(Activity act, Ui ui, JSONObject route, LinearLayout body, int unused) {
+        if (body.getChildCount() > 0) {
+            return;
+        }
+        try {
+            body.addView(CtxSheet.content(act, ui, route));
+        } catch (Throwable t) {
+            AppTrace.add("ui", "ctxinline content !! " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** 迷你比例条：已用/剩余 两段。 */
+    private static View miniBar(Ui ui, int usedPct) {
+        LinearLayout track = new LinearLayout(ui.ctx);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(ui.round(ui.col(M3.SURFACE_CONTAINER_HIGHEST), 999));
+        int used = Math.max(0, Math.min(100, usedPct));
+        View fill = new View(ui.ctx);
+        fill.setBackground(ui.round(ui.col(M3.TERTIARY), 999));
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, used / 100f);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f - used / 100f);
+        track.addView(fill, flp);
+        track.addView(new View(ui.ctx), rlp);
+        return track;
+    }
+}

@@ -1,0 +1,1228 @@
+package com.magpie.android;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
+import android.os.StatFs;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * 在 App 里把 magpie 本体更新掉。
+ *
+ * <p>magpie 是个 Go 程序：App 只是壳，真正干活的是 {@code filesDir/magpie/magpie}
+ * 这个 ELF。上游把每个版本发布成 yetone/magpie-releases 的 GitHub Release，
+ * 并在 {@code https://usemagpie.ai/api/latest} 给出同一版本的清单（版本号、更新
+ * 说明、每个文件的 SHA-256）。所以更新就是四件事：
+ *
+ * <ol>
+ *   <li>问清单：最新版本是多少，比本机新吗；</li>
+ *   <li>下载 {@code magpie-cli-android-arm64}（约 70 MB，支持断点续传）；</li>
+ *   <li>核对 SHA-256，跑一次 {@code magpie.new version} 做冒烟测试（直接 exec
+ *       不行就走 {@code /system/bin/linker64}，和 GatewayService 启动时一样）；</li>
+ *   <li>把旧文件留成 {@code magpie.bak}，新文件 rename 到位，再让
+ *       GatewayService 重启 —— 正在跑的老进程继续用老 inode，新进程用新文件，
+ *       中间不空窗。</li>
+ * </ol>
+ *
+ * <p>为什么不直接跑 {@code magpie update}：本工程自建的二进制是
+ * {@code GOOS=linux} 编的，magpie 自己算出来的资产名是
+ * {@code magpie-cli-linux-arm64}，那是桌面 GUI 版（动态链接 glibc + GTK），
+ * Android 上会段错误。所以资产名必须由壳自己按 ABI 指定为
+ * {@code magpie-cli-android-arm64}。
+ */
+public final class Updater {
+
+    private static final String TAG = "MagpieUpdater";
+
+    /** 官方更新清单：版本、说明、每个文件的 SHA-256。 */
+    public static final String DEFAULT_FEED = "https://usemagpie.ai/api/latest";
+
+    /** 备用源：GitHub Releases API。未认证时限流很凶，所以只在官方源失败时用。 */
+    public static final String GITHUB_FEED =
+            "https://api.github.com/repos/yetone/magpie-releases/releases/latest";
+
+    /** 更新说明显示的 GitHub 页面。 */
+    public static final String RELEASES_PAGE =
+            "https://github.com/yetone/magpie-releases/releases";
+
+    public interface Step {
+        void status(String text);
+
+        /** done/total 都是字节；total<=0 表示未知。 */
+        void progress(long done, long total);
+    }
+
+    /** 清单里的一条发布。 */
+    public static final class Release {
+        public String version = "";
+        public String notes = "";
+        public String page = "";
+        public String assetName = "";
+        public String assetUrl = "";
+        public String sha256 = "";
+        public long size = -1;
+
+        public boolean hasAsset() {
+            return assetUrl != null && assetUrl.length() > 0;
+        }
+
+        @Override
+        public String toString() {
+            return version + (hasAsset() ? " (" + assetName + ")" : "");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 检查更新的进度（Activity 重建后还能接着看）
+    // ------------------------------------------------------------------
+
+    private static volatile boolean running;
+    private static volatile String stage = "";
+    private static volatile long done = -1;
+    private static volatile long total = -1;
+    private static volatile String error = "";
+    private static volatile Release checked;
+
+    public static boolean isRunning() {
+        return running;
+    }
+
+    public static String stage() {
+        return stage;
+    }
+
+    public static long done() {
+        return done;
+    }
+
+    public static long total() {
+        return total;
+    }
+
+    public static String error() {
+        return error;
+    }
+
+    /** 上一次 {@link #latest} 拿到的清单，重进界面时先显示它。 */
+    public static Release lastChecked() {
+        return checked;
+    }
+
+    private Updater() {
+    }
+
+    // ------------------------------------------------------------------
+    // 版本
+    // ------------------------------------------------------------------
+
+    /** 本机二进制的版本，例如 "0.1.3307"；自建的壳版本是 "android-1.0"。 */
+    public static String localVersion(Context ctx) {
+        // 必须和真正在用的内核一致：老版本升上来时 binary(ctx) 那个文件已经不被采用了。
+        File bin;
+        try {
+            bin = GatewayService.ensureBinary(ctx);
+        } catch (Throwable t) {
+            bin = GatewayService.binary(ctx);
+        }
+        if (!bin.exists()) {
+            return "";
+        }
+        try {
+            return clean(runVersion(ctx, bin));
+        } catch (IOException e) {
+            Log.w(TAG, "读本机版本失败: " + e);
+            return "";
+        }
+    }
+
+    /** 把 "magpie 0.1.3307\n" 收成 "0.1.3307"。 */
+    static String clean(String out) {
+        if (out == null) {
+            return "";
+        }
+        String s = out.trim();
+        if (s.length() == 0) {
+            return "";
+        }
+        // 可能有多行（日志、警告），挑第一行带 magpie 的
+        for (String line : s.split("\n")) {
+            line = line.trim();
+            if (line.length() == 0) {
+                continue;
+            }
+            int at = line.toLowerCase(Locale.ROOT).indexOf("magpie");
+            if (at >= 0) {
+                line = line.substring(at + 6).trim();
+            }
+            if (line.length() > 0) {
+                int sp = line.indexOf(' ');
+                if (sp > 0) {
+                    line = line.substring(0, sp);
+                }
+                return line;
+            }
+        }
+        return "";
+    }
+
+    /** "1.2.3" → {1,2,3,0}；不是纯数字的版本（自建、git describe）返回 null。 */
+    static int[] semver(String v) {
+        String s = clean(v);
+        if (!s.matches("\\d+(\\.\\d+){0,2}")) {
+            return null;
+        }
+        String[] parts = s.split("\\.");
+        int[] r = new int[3];
+        for (int i = 0; i < parts.length && i < 3; i++) {
+            try {
+                r[i] = Integer.parseInt(parts[i]);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        return r;
+    }
+
+    /** latest 比 local 新吗。自建版本（android-1.0）没有可比性，只要有发布就算新。 */
+    public static boolean newer(String latest, String local) {
+        if (latest == null || latest.trim().length() == 0) {
+            return false;
+        }
+        String l = clean(local);
+        String r = clean(latest);
+        if (l.equals(r)) {
+            return false;
+        }
+        int[] a = semver(r);
+        int[] b = semver(l);
+        if (a == null) {
+            return false;
+        }
+        if (b == null) {
+            // 自建版（android-1.0）或者根本读不出版本：任何官方发布都值得换
+            return true;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (a[i] != b[i]) {
+                return a[i] > b[i];
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // 问清单
+    // ------------------------------------------------------------------
+
+    static String feed(Context ctx) {
+        String custom = Prefs.updateFeed(ctx);
+        if (custom != null && custom.trim().length() > 0) {
+            // 自填的更新源必须是 https：这里下的是要 exec 的内核可执行文件，
+            // 明文源等于把代码执行权交给链路上的任何人。非 https 一律忽略。
+            String c = custom.trim();
+            if (c.toLowerCase(java.util.Locale.US).startsWith("https://")) {
+                return c;
+            }
+            Log.w(TAG, "忽略非 https 的内核更新源: " + c);
+        }
+        // 稳定版：发布满三天后才推送的版本；每个版本：最新（含紧急修复）
+        if (Prefs.stableChannel(ctx)) {
+            return DEFAULT_FEED + "?channel=stable";
+        }
+        return DEFAULT_FEED;
+    }
+
+    /** 本机该下哪个文件。壳里只发 arm64 / armv7 的 ELF。 */
+    public static String assetName() {
+        String abi = Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0
+                ? Build.SUPPORTED_ABIS[0] : "arm64-v8a";
+        if (abi.startsWith("arm64")) {
+            return "magpie-cli-android-arm64";
+        }
+        if (abi.startsWith("armeabi") || abi.startsWith("arm")) {
+            return "magpie-cli-android-arm";
+        }
+        return "magpie-cli-android-arm64";
+    }
+
+    /**
+     * 拉最新发布。先问设置里的源（默认 usemagpie.ai），失败再问 GitHub。
+     * 拿不到就抛 IOException，消息直接给人看。
+     */
+    public static Release latest(Context ctx) throws IOException {
+        String primary = feed(ctx);
+        boolean stable = Prefs.stableChannel(ctx);
+        IOException first = null;
+        try {
+            Release r = parse(ctx, fetchJson(ctx, primary));
+            checked = r;
+            return r;
+        } catch (IOException e) {
+            first = e;
+            Log.w(TAG, "更新源 " + primary + " 失败: " + e);
+        }
+        // 稳定版渠道不能退回 GitHub 的最新 Release：那等于用户选了稳定版却被推最新
+        // 测试版。稳定版源不可用时宁可报错，也不跨渠道。
+        if (!stable && !primary.startsWith(GITHUB_FEED)) {
+            try {
+                Release r = parse(ctx, fetchJson(ctx, GITHUB_FEED));
+                checked = r;
+                return r;
+            } catch (IOException e) {
+                Log.w(TAG, "备用更新源失败: " + e);
+                throw new IOException(first.getMessage() + "；GitHub 也没成：" + e.getMessage());
+            }
+        }
+        if (stable) {
+            throw new IOException("稳定版更新源不可用：" + first.getMessage()
+                    + "（已保持稳定版渠道，不会改用最新版；可稍后重试或切换为测试版）");
+        }
+        throw first;
+    }
+
+    private static String fetchJson(Context ctx, String url) throws IOException {
+        HttpURLConnection c = open(url);
+        try {
+            int code = c.getResponseCode();
+            if (code != 200) {
+                String body = "";
+                try (InputStream in = c.getErrorStream()) {
+                    if (in != null) {
+                        body = readSmall(in);
+                    }
+                } catch (IOException ignored) {
+                }
+                throw new IOException("更新源返回 " + code
+                        + (body.length() > 0 ? "：" + shorten(body, 160) : ""));
+            }
+            try (InputStream in = c.getInputStream()) {
+                return readSmall(in);
+            }
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    /** 两种源的 JSON 都吃：usemagpie 的 assets 是对象，GitHub 的是数组。 */
+    static Release parse(Context ctx, String json) throws IOException {
+        JSONObject o;
+        try {
+            o = new JSONObject(json);
+        } catch (Exception e) {
+            throw new IOException("更新源返回的不是 JSON");
+        }
+        if (o.optString("message", "").length() > 0 && o.optString("version", "").length() == 0) {
+            throw new IOException("更新源说：" + shorten(o.optString("message"), 160));
+        }
+
+        Release r = new Release();
+        String tag = o.optString("tag_name", "");
+        if (tag.length() > 0) { // GitHub Releases API
+            r.version = clean(tag);
+            r.notes = o.optString("body", "");
+            r.page = o.optString("html_url", "");
+            JSONArray assets = o.optJSONArray("assets");
+            String want = assetName();
+            if (assets != null) {
+                for (int i = 0; i < assets.length(); i++) {
+                    JSONObject a = assets.optJSONObject(i);
+                    if (a == null) {
+                        continue;
+                    }
+                    String name = a.optString("name", "");
+                    if (name.equals(want) || (r.assetName.length() == 0 && name.startsWith("magpie-cli-android-"))) {
+                        r.assetName = name;
+                        r.assetUrl = a.optString("browser_download_url", "");
+                        r.size = a.optLong("size", -1);
+                        r.sha256 = digestFrom(a.optString("digest", ""));
+                        if (name.equals(want)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else { // usemagpie.ai/api/latest
+            r.version = clean(o.optString("version", ""));
+            r.notes = o.optString("notes", "");
+            r.page = o.optString("url", "");
+            JSONObject assets = o.optJSONObject("assets");
+            String want = assetName();
+            if (assets != null) {
+                JSONObject a = assets.optJSONObject(want);
+                if (a == null) {
+                    // 名字对不上就挑第一个 android 的
+                    java.util.Iterator<String> it = assets.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        if (k.startsWith("magpie-cli-android-") || k.startsWith("magpie-android-")) {
+                            a = assets.optJSONObject(k);
+                            break;
+                        }
+                    }
+                }
+                if (a != null) {
+                    r.assetName = a.optString("name", want);
+                    r.assetUrl = a.optString("url", "");
+                    r.size = a.optLong("size", -1);
+                    r.sha256 = digestFrom(a.optString("sha256", ""));
+                }
+            }
+        }
+        if (r.version.length() == 0) {
+            throw new IOException("更新源没给版本号");
+        }
+        if (r.page.length() == 0) {
+            r.page = RELEASES_PAGE;
+        }
+        if (r.assetName.length() == 0) {
+            r.assetName = assetName();
+        }
+        return r;
+    }
+
+    private static String digestFrom(String s) {
+        if (s == null) {
+            return "";
+        }
+        s = s.trim().toLowerCase(Locale.ROOT);
+        if (s.startsWith("sha256:")) {
+            s = s.substring(7);
+        }
+        return s.matches("[0-9a-f]{64}") ? s : "";
+    }
+
+    // ------------------------------------------------------------------
+    // 下载 + 校验 + 落位
+    // ------------------------------------------------------------------
+
+    /** 更新用的临时目录：filesDir/magpie/update。 */
+    static File updateDir(Context ctx) {
+        return new File(GatewayService.rootDir(ctx), "update");
+    }
+
+    /**
+     * 把 release 装到本机。返回装好的版本号。
+     *
+     * <p>线程阻塞（70 MB 下载），只能在后台线程调。
+     */
+    public static String install(Context ctx, Release rel, Step step) throws IOException {
+        // 只校验「文件和清单一致」不够，还要防降级：被劫持的源可以下发旧版
+        // 正版内核，把用户送回有已知问题的版本。顺带把地址限成 https。
+        if (rel == null || rel.version == null || rel.version.isEmpty()) {
+            throw new IOException("清单没有版本号，拒绝安装");
+        }
+        String local0 = localVersion(ctx);
+        if (local0 != null && !local0.isEmpty() && !newer(rel.version, local0)) {
+            throw new IOException("清单里的版本 v" + rel.version + " 不比本机 v"
+                    + local0 + " 新，拒绝安装（防降级）");
+        }
+        if (rel.assetUrl == null
+                || !rel.assetUrl.toLowerCase(java.util.Locale.US).startsWith("https://")) {
+            throw new IOException("下载地址不是 https，拒绝安装");
+        }
+        // 内置 bun 版的内核打包在 libmagpie.so 里（nativeLibraryDir），
+        // 换成 files/magpie/magpie 会退回 app 私有目录、在 Android 10+ 上 exec 不了。
+        // 所以这个变体不支持用户自己升级内核，直接明确拒绝，别让他下完再失败。
+        if (GatewayService.isBundledBun(ctx)) {
+            throw new IOException("内置 bun 版不支持单独升级内核：内核已随安装包更新，"
+                    + "请等 App 新版本一起升级。");
+        }
+        if (rel == null || !rel.hasAsset()) {
+            throw new IOException("这条发布里没有安卓用的二进制（" + assetName() + "）");
+        }
+        File root = GatewayService.rootDir(ctx);
+        File dir = updateDir(ctx);
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            throw new IOException("无法创建目录 " + dir);
+        }
+
+        // 空间：要放得下新文件 + 一份备份
+        long need = (rel.size > 0 ? rel.size : 80L * 1024 * 1024) * 2;
+        StatFs fs = new StatFs(root.getAbsolutePath());
+        long free = fs.getAvailableBytes();
+        if (free < need) {
+            throw new IOException(I18n.format(Locale.ROOT,
+                    "存储空间不够：要 %s，只剩 %s", mb(need), mb(free)));
+        }
+
+        File part = new File(dir, rel.assetName + ".part");
+        step.status("下载 " + rel.assetName + "（" + (rel.size > 0 ? mb(rel.size) : "未知大小") + "）…");
+        download(ctx, rel, part, step);
+
+        // 校验：源必须提供 SHA-256，缺了就拒绝安装（不能静默只比大小，否则二进制可被替换）
+        String sum = sha256(part);
+        if (rel.sha256 == null || rel.sha256.length() == 0) {
+            part.delete();
+            throw new IOException("发布源未提供 SHA-256，无法校验完整性，已拒绝安装（可换源或稍后重试）");
+        }
+        if (!rel.sha256.equalsIgnoreCase(sum)) {
+            part.delete();
+            throw new IOException("SHA-256 不对：期望 " + rel.sha256.substring(0, 16) + "…，实际 "
+                    + sum.substring(0, 16) + "…（文件已删除，重试一次）");
+        }
+        if (rel.size > 0 && part.length() != rel.size) {
+            part.delete();
+            throw new IOException("大小不对：期望 " + rel.size + "，实际 " + part.length());
+        }
+        step.status("完整（" + mb(part.length()) + "，SHA-256 " + sum.substring(0, 12) + "…）");
+        step.progress(part.length(), part.length());
+
+        File staged = new File(dir, "magpie." + rel.version + ".new");
+        if (staged.exists() && !staged.delete()) {
+            throw new IOException("删不掉旧的 " + staged);
+        }
+        if (!part.renameTo(staged)) {
+            copy(part, staged);
+            part.delete();
+        }
+        chmod0755(staged);
+
+        // 冒烟：跑得起来才算数，别把壳变砖
+        step.status("试跑新版本…");
+        String v;
+        try {
+            v = clean(runVersion(ctx, staged));
+        } catch (IOException e) {
+            staged.delete();
+            throw new IOException("新二进制跑不起来，已放弃这次更新（" + e.getMessage() + "）");
+        }
+        if (v.length() == 0) {
+            staged.delete();
+            throw new IOException("新二进制没报版本，已放弃这次更新");
+        }
+
+        // 留一份能回滚的旧文件
+        File cur = GatewayService.binary(ctx);
+        File bak = new File(root, "magpie.bak");
+        if (cur.exists()) {
+            step.status("备份当前版本…");
+            try {
+                if (bak.exists()) {
+                    bak.delete();
+                }
+                copy(cur, bak);
+                chmod0755(bak);
+            } catch (IOException e) {
+                Log.w(TAG, "备份失败，继续更新: " + e);
+            }
+        }
+
+        // Linux 上 rename 覆盖正在执行的 ELF 是原子的：老进程继续跑老 inode，
+        // 重启后的新进程跑新文件。
+        step.status("换上新版本 " + v + "…");
+        if (!staged.renameTo(cur)) {
+            copy(staged, cur);
+            staged.delete();
+        }
+        chmod0755(cur);
+        Prefs.noteInstalled(ctx, v, cur.length());
+        step.status("已更新到 " + v);
+        return v;
+    }
+
+    /** 用备份换回来。 */
+    public static void rollback(Context ctx) throws IOException {
+        File root = GatewayService.rootDir(ctx);
+        File bak = new File(root, "magpie.bak");
+        File cur = GatewayService.binary(ctx);
+        if (!bak.exists() || bak.length() < 1024) {
+            throw new IOException("没有可回滚的备份");
+        }
+        String v = clean(runVersion(ctx, bak));
+        File tmp = new File(root, "magpie.rollback");
+        copy(bak, tmp);
+        chmod0755(tmp);
+        if (!tmp.renameTo(cur)) {
+            copy(tmp, cur);
+            tmp.delete();
+        }
+        chmod0755(cur);
+        Prefs.noteInstalled(ctx, v, cur.length());
+    }
+
+    /** 最多自动重试几次（每次都是断点续传，不是从头下）。 */
+    private static final int DOWNLOAD_RETRIES = 5;
+
+    /** 多连接分块下载的连接数：官方源走 Cloudflare，单连接实测 ~0.4–1 MB/s，4 条能到 3–4 MB/s。 */
+    private static final int PARALLEL_CONNECTIONS = 4;
+    /** 小于这个大小不值得切多连接。 */
+    private static final long PARALLEL_MIN_BYTES = 8L * 1024 * 1024;
+    /** 每个分块内部遇到网络抖动时最多续传几次。 */
+    private static final int SEGMENT_RETRIES = 8;
+
+    /**
+     * GET asset 到 part，支持断点续传；边下边报进度。
+     *
+     * <p>网络抖一下就整包失败，用户看到的是「下载不动了，然后失败」——
+     * 100MB 的包在移动网络/VPN 下几乎必然遇到一次 60 秒读超时。
+     * 这里对「超时/连接断开/对方断流」这几类失败自动续传重试，
+     * 每次从已下载的字节数继续（Range），最多 5 次。
+     */
+    private static void download(Context ctx, Release rel, File part, Step step) throws IOException {
+        IOException last = null;
+        for (int attempt = 1; attempt <= DOWNLOAD_RETRIES; attempt++) {
+            try {
+                // 先试多连接分块下载：单连接被源限速时能快 3~4 倍；
+                // 源不支持 Range / 文件太小 / 已有断点 part 就返回 false 走单连接续传。
+                if (downloadParallel(ctx, rel, part, step)) {
+                    return;
+                }
+                downloadOnce(ctx, rel, part, step, false);
+                return;
+            } catch (IOException e) {
+                last = e;
+                if (attempt >= DOWNLOAD_RETRIES || !retryable(e)) {
+                    throw e;
+                }
+                long have = downloadedBytes(part);
+                long total = rel != null && rel.size > 0 ? rel.size : 0;
+                step.status("网络中断，正在续传重试（第 " + (attempt + 1) + "/"
+                        + DOWNLOAD_RETRIES + " 次）");
+                step.progress(have, total);
+                AppTrace.add("update", "下载重试 " + attempt + "：" + e.getMessage()
+                        + "（已存 " + have + " 字节）");
+                try {
+                    // 退避一下：立刻重连多半还是同一条烂路由
+                    Thread.sleep(Math.min(6000L, 1200L * attempt));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
+        throw last == null ? new IOException("下载失败") : last;
+    }
+
+    /** 已下载的字节数：part（单连接）或分块文件之和。 */
+    private static long downloadedBytes(File part) {
+        if (part == null) {
+            return 0;
+        }
+        if (part.exists()) {
+            return part.length();
+        }
+        File dir = part.getParentFile();
+        if (dir == null) {
+            return 0;
+        }
+        long sum = 0;
+        File[] fs = dir.listFiles();
+        if (fs != null) {
+            String prefix = part.getName() + ".";
+            for (File f : fs) {
+                String n = f.getName();
+                if (n.startsWith(prefix) && n.contains(".seg")) {
+                    sum += f.length();
+                }
+            }
+        }
+        return sum;
+    }
+
+    /** 从 Content-Range: bytes 0-0/12345 里解析总大小；解析不到返回 -1。 */
+    private static long parseTotalFromContentRange(String cr) {
+        if (cr == null) {
+            return -1;
+        }
+        int slash = cr.lastIndexOf('/');
+        if (slash < 0 || slash + 1 >= cr.length()) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(cr.substring(slash + 1).trim());
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * 多连接分块下载（Range 并行）。
+     *
+     * @return true = 已把完整文件写到 part；false = 这个源不适合并行（不支持 Range /
+     *         文件太小 / 已有单连接断点），调用方应走原来的 downloadOnce。
+     * @throws IOException 下载失败（分块文件会保留，下次从断点续传）
+     */
+    private static boolean downloadParallel(Context ctx, Release rel, File part, Step step)
+            throws IOException {
+        if (rel == null || rel.assetUrl == null || rel.assetUrl.isEmpty() || part == null) {
+            return false;
+        }
+        // 先探测是否支持 Range：Range: bytes=0-0 应返回 206 + Content-Range: bytes 0-0/<total>
+        long probeTotal = -1;
+        HttpURLConnection probe = open(rel.assetUrl);
+        probe.setRequestProperty("Range", "bytes=0-0");
+        int pcode;
+        try {
+            pcode = probe.getResponseCode();
+        } catch (IOException e) {
+            probe.disconnect();
+            throw new IOException("连不上下载地址：" + e.getMessage());
+        }
+        try {
+            if (pcode == 206) {
+                probeTotal = parseTotalFromContentRange(probe.getHeaderField("Content-Range"));
+            } else if (pcode != 200) {
+                return false;   // 交给单连接路径给出具体错误
+            }
+        } finally {
+            probe.disconnect();
+        }
+        if (pcode != 206 || probeTotal <= 0) {
+            return false;   // 源不支持 Range
+        }
+        long total = probeTotal;
+        if (rel.size > 0 && rel.size != total) {
+            return false;   // 清单大小和服务器不一致：交给单连接按原逻辑报错
+        }
+        if (total < PARALLEL_MIN_BYTES) {
+            return false;
+        }
+        if (part.exists()) {
+            if (part.length() == total) {
+                return true;    // 已经下完
+            }
+            if (part.length() > 0) {
+                return false;   // 有单连接留下的断点：继续用单连接续传，别丢进度
+            }
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+        }
+        final File dir = part.getParentFile();
+        if (dir == null) {
+            return false;
+        }
+        // 清理其它版本遗留的分块文件，避免把旧版本字节拼进来
+        final String segPrefix = part.getName() + "." + rel.version + ".seg";
+        File[] old = dir.listFiles();
+        if (old != null) {
+            for (File f : old) {
+                String n = f.getName();
+                if (n.startsWith(part.getName() + ".") && n.contains(".seg")
+                        && !n.startsWith(segPrefix)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        }
+        final int n = PARALLEL_CONNECTIONS;
+        final long[] segSize = new long[n];
+        final long[] segStart = new long[n];
+        final File[] segFiles = new File[n];
+        long base = total / n;
+        long rem = total % n;
+        long pos = 0;
+        for (int i = 0; i < n; i++) {
+            segSize[i] = base + (i < rem ? 1 : 0);
+            segStart[i] = pos;
+            pos += segSize[i];
+            segFiles[i] = new File(dir, segPrefix + i);
+        }
+        final long fTotal = total;
+        final AtomicLong done = new AtomicLong(0);
+        for (int i = 0; i < n; i++) {
+            long have = segFiles[i].exists() ? segFiles[i].length() : 0;
+            if (have > segSize[i]) {
+                //noinspection ResultOfMethodCallIgnored
+                segFiles[i].delete();
+                have = 0;
+            }
+            done.addAndGet(have);
+        }
+        final Object progLock = new Object();
+        final long[] lastReport = {done.get(), System.currentTimeMillis()};
+        final AtomicReference<IOException> firstErr = new AtomicReference<>();
+        final AtomicBoolean stop = new AtomicBoolean(false);
+        Thread[] workers = new Thread[n];
+        for (int i = 0; i < n; i++) {
+            final int idx = i;
+            Thread t = new Thread(() -> {
+                try {
+                    downloadSegment(rel.assetUrl, segFiles[idx], segStart[idx], segSize[idx],
+                            done, fTotal, progLock, lastReport, step, stop);
+                } catch (IOException e) {
+                    firstErr.compareAndSet(null, e);
+                    stop.set(true);
+                } catch (Throwable t2) {
+                    String m = t2.getMessage() == null ? t2.toString() : t2.getMessage();
+                    firstErr.compareAndSet(null, new IOException(m, t2));
+                    stop.set(true);
+                }
+            }, "magpie-dl-" + i);
+            t.setDaemon(true);
+            t.start();
+            workers[i] = t;
+        }
+        boolean interrupted = false;
+        for (Thread t : workers) {
+            try {
+                t.join();
+            } catch (InterruptedException ie) {
+                interrupted = true;
+                stop.set(true);
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("下载被中断（分块已保留，可续传）");
+        }
+        IOException err = firstErr.get();
+        if (err != null) {
+            throw err;
+        }
+        for (int i = 0; i < n; i++) {
+            if (!segFiles[i].isFile() || segFiles[i].length() != segSize[i]) {
+                throw new IOException("下载不完整（分块 " + i + " 大小不对，可重试续传）");
+            }
+        }
+        // 合并分块到 part
+        FileOutputStream out = null;
+        try {
+            out = new FileOutputStream(part);
+            byte[] buf = new byte[1 << 16];
+            for (int i = 0; i < n; i++) {
+                try (InputStream in = new FileInputStream(segFiles[i])) {
+                    int r;
+                    while ((r = in.read(buf)) > 0) {
+                        out.write(buf, 0, r);
+                    }
+                }
+            }
+            out.flush();
+            out.getFD().sync();
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+            throw new IOException("合并分块失败：" + e.getMessage());
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+        long got = part.length();
+        if (got != total) {
+            //noinspection ResultOfMethodCallIgnored
+            part.delete();
+            throw new IOException("下载不完整：" + got + " / " + total + "（可重试续传）");
+        }
+        for (int i = 0; i < n; i++) {
+            //noinspection ResultOfMethodCallIgnored
+            segFiles[i].delete();
+        }
+        step.progress(total, total);
+        AppTrace.add("update", "多连接下载完成（" + n + " 连接，"
+                + (total >> 20) + "MB）");
+        return true;
+    }
+
+    /** 单个分块的下载循环：从 seg 已有长度续传，内部对网络抖动自动续传重试。 */
+    private static void downloadSegment(String url, File seg, long start, long size,
+                                        AtomicLong done, long total, Object progLock,
+                                        long[] lastReport, Step step, AtomicBoolean stop)
+            throws IOException {
+        final long end = start + size - 1;
+        int attempt = 0;
+        while (true) {
+            if (stop.get()) {
+                throw new IOException("下载已中止");
+            }
+            long have = seg.exists() ? seg.length() : 0;
+            if (have > size) {
+                //noinspection ResultOfMethodCallIgnored
+                seg.delete();
+                have = 0;
+            }
+            if (have >= size) {
+                return;
+            }
+            attempt++;
+            HttpURLConnection c = open(url);
+            c.setRequestProperty("Range", "bytes=" + (start + have) + "-" + end);
+            try {
+                int code;
+                try {
+                    code = c.getResponseCode();
+                } catch (IOException e) {
+                    throw new IOException("连不上下载地址：" + e.getMessage());
+                }
+                if (code != 206) {
+                    if (code == 200) {
+                        throw new IOException("下载源不支持分块（返回 200）");
+                    }
+                    throw new IOException("下载失败：" + code);
+                }
+                long written = 0;
+                long limit = size - have;
+                try (InputStream in = new BufferedInputStream(c.getInputStream(), 1 << 16);
+                     OutputStream out = new BufferedOutputStream(
+                             new FileOutputStream(seg, true), 1 << 16)) {
+                    byte[] buf = new byte[1 << 16];
+                    int read;
+                    while ((read = in.read(buf)) > 0) {
+                        if (stop.get()) {
+                            throw new IOException("下载已中止");
+                        }
+                        if (written + read > limit) {
+                            read = (int) (limit - written);
+                            if (read <= 0) {
+                                break;
+                            }
+                        }
+                        out.write(buf, 0, read);
+                        written += read;
+                        long cur = done.addAndGet(read);
+                        long now = System.currentTimeMillis();
+                        synchronized (progLock) {
+                            if (cur - lastReport[0] > (1 << 20) || now - lastReport[1] > 400) {
+                                lastReport[0] = cur;
+                                lastReport[1] = now;
+                                step.progress(Math.min(cur, total), total);
+                            }
+                        }
+                    }
+                    out.flush();
+                }
+                if (seg.length() >= size) {
+                    return;
+                }
+            } catch (IOException e) {
+                if (stop.get() || attempt >= SEGMENT_RETRIES || !retryable(e)) {
+                    throw e;
+                }
+                synchronized (progLock) {
+                    step.status("网络中断，正在续传重试（第 " + (attempt + 1) + "/"
+                            + SEGMENT_RETRIES + " 次）");
+                }
+                AppTrace.add("update", "分块重试 " + attempt + "：" + e.getMessage());
+                try {
+                    Thread.sleep(Math.min(6000L, 1200L * attempt));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            } finally {
+                c.disconnect();
+            }
+        }
+    }
+
+    /** 这些失败值得重试（网络类）；416/404/磁盘满之类的直接抛。 */
+    private static boolean retryable(IOException e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.net.SocketTimeoutException
+                    || t instanceof java.net.ConnectException
+                    || t instanceof java.net.UnknownHostException
+                    || t instanceof java.net.SocketException) {
+                return true;
+            }
+        }
+        String m = e.getMessage();
+        return m != null && (m.contains("下载中断") || m.contains("连不上下载地址"));
+    }
+
+    /** @param retried416 已经因为 416 从头下过一次了，再 416 直接报错，不递归 */
+    private static void downloadOnce(Context ctx, Release rel, File part, Step step,
+                                     boolean retried416) throws IOException {
+        long have = part.exists() ? part.length() : 0;
+        if (rel.size > 0 && have > rel.size) {
+            part.delete();
+            have = 0;
+        }
+        if (rel.size > 0 && have == rel.size) {
+            return; // 上次已经下完，交给校验
+        }
+
+        HttpURLConnection c = open(rel.assetUrl);
+        if (have > 0) {
+            c.setRequestProperty("Range", "bytes=" + have + "-");
+        }
+        int code;
+        try {
+            code = c.getResponseCode();
+        } catch (IOException e) {
+            c.disconnect();
+            throw new IOException("连不上下载地址：" + e.getMessage());
+        }
+        if (code == 416) { // 续传位置越界，从头来
+            c.disconnect();
+            part.delete();
+            // 只允许重来一次：镜像持续返回 416 时，旧写法会自己调自己（无上限），
+            // 最后 StackOverflowError，而且 running 标志还留在 true。
+            if (retried416) {
+                throw new IOException("下载地址一直返回 416（续传位置无效），换一个更新源再试");
+            }
+            downloadOnce(ctx, rel, part, step, true);
+            return;
+        }
+        if (code != 200 && code != 206) {
+            String body = "";
+            try (InputStream in = c.getErrorStream()) {
+                if (in != null) {
+                    body = readSmall(in);
+                }
+            } catch (IOException ignored) {
+            }
+            c.disconnect();
+            throw new IOException("下载失败：" + code + (body.length() > 0 ? "：" + shorten(body, 120) : ""));
+        }
+        boolean resuming = code == 206 && have > 0;
+        if (!resuming) {
+            have = 0;
+            part.delete();
+        }
+        long total = rel.size > 0 ? rel.size : (have + c.getContentLength());
+        // 服务器没给 Content-Length 时 total 是负的：钳到 0，别让进度条除以负数
+        if (total < 0) {
+            total = 0;
+        }
+        step.progress(have, total);
+
+        try (InputStream in = new BufferedInputStream(c.getInputStream(), 1 << 16);
+             OutputStream out = new BufferedOutputStream(new FileOutputStream(part, resuming), 1 << 16)) {
+            byte[] buf = new byte[1 << 16];
+            long n = have;
+            long last = 0;
+            long lastAt = 0;
+            int read;
+            // 上限 600MB：内核正常 100MB 上下。没有上限时，一个被劫持的源
+            // 可以一直写盘把手机塞满（S24）。
+            final long MAX = 600L * 1024 * 1024;
+            while ((read = in.read(buf)) > 0) {
+                out.write(buf, 0, read);
+                n += read;
+                if (n > MAX) {
+                    throw new IOException("下载超过 600MB，已中止（更新源可能有问题）");
+                }
+                long now = System.currentTimeMillis();
+                if (n - last > (1 << 20) || now - lastAt > 400) {
+                    step.progress(n, total);
+                    last = n;
+                    lastAt = now;
+                }
+            }
+            out.flush();
+            if (out instanceof FileOutputStream) {
+                ((FileOutputStream) out).getFD().sync();
+            }
+        } catch (IOException e) {
+            throw new IOException("下载中断（" + mb(part.length()) + " 已保存，可续传）：" + e.getMessage());
+        } finally {
+            c.disconnect();
+        }
+        if (rel.size > 0 && part.length() != rel.size) {
+            throw new IOException("下载不完整：" + part.length() + " / " + rel.size + "（可重试续传）");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 跑二进制
+    // ------------------------------------------------------------------
+
+    /** 直接 exec；Android 10+ 拒绝时改走 /system/bin/linker64，和 GatewayService 一样。 */
+    static String runVersion(Context ctx, File bin) throws IOException {
+        try {
+            return exec(ctx, bin, false);
+        } catch (IOException direct) {
+            Log.i(TAG, "直接 exec 失败（" + direct.getMessage() + "），改走 linker64");
+            return exec(ctx, bin, true);
+        }
+    }
+
+    private static String exec(Context ctx, File bin, boolean viaLinker) throws IOException {
+        List<String> cmd = new ArrayList<>();
+        if (viaLinker) {
+            cmd.add("/system/bin/linker64");
+        }
+        cmd.add(bin.getAbsolutePath());
+        cmd.add("version");
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(GatewayService.rootDir(ctx));
+        pb.redirectErrorStream(true);
+        java.util.Map<String, String> env = pb.environment();
+        env.put("HOME", GatewayService.homeDir(ctx).getAbsolutePath());
+        env.put("PATH", bin.getParentFile().getAbsolutePath() + ":/system/bin:/system/xbin");
+        env.put("LANG", "C.UTF-8");
+        Process p = pb.start();
+        StringBuilder sb = new StringBuilder();
+        Thread reader = new Thread(() -> {
+            try (InputStream in = p.getInputStream()) {
+                byte[] buf = new byte[4096];
+                int r;
+                while ((r = in.read(buf)) > 0) {
+                    if (sb.length() < 8192) {
+                        sb.append(new String(buf, 0, r, "UTF-8"));
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }, "magpie-version");
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            boolean done = p.waitFor(25, java.util.concurrent.TimeUnit.SECONDS);
+            if (!done) {
+                p.destroy();
+                throw new IOException("新二进制 25 秒没回话");
+            }
+            reader.join(2000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("被中断");
+        }
+        int code = p.exitValue();
+        String out = sb.toString().trim();
+        if (code != 0) {
+            throw new IOException("退出码 " + code + (out.length() > 0 ? "：" + shorten(out, 200) : ""));
+        }
+        if (out.length() == 0) {
+            throw new IOException("没有输出");
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // 小工具
+    // ------------------------------------------------------------------
+
+    private static HttpURLConnection open(String url) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(20000);
+        c.setReadTimeout(60000);
+        c.setInstanceFollowRedirects(true);
+        c.setRequestProperty("User-Agent", "magpie-android");
+        c.setRequestProperty("Accept", "*/*");
+        return c;
+    }
+
+    private static String readSmall(InputStream in) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int r;
+        int n = 0;
+        while ((r = in.read(buf)) > 0 && n < 1 << 20) {
+            out.write(buf, 0, r);
+            n += r;
+        }
+        return new String(out.toByteArray(), "UTF-8");
+    }
+
+    static String sha256(File f) throws IOException {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = new BufferedInputStream(new FileInputStream(f), 1 << 16)) {
+                byte[] buf = new byte[1 << 16];
+                int r;
+                while ((r = in.read(buf)) > 0) {
+                    md.update(buf, 0, r);
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) {
+                sb.append(I18n.format(Locale.ROOT, "%02x", b));
+            }
+            return sb.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException("没有 SHA-256", e);
+        }
+    }
+
+    static void copy(File from, File to) throws IOException {
+        try (InputStream in = new BufferedInputStream(new FileInputStream(from), 1 << 16);
+             FileOutputStream out = new FileOutputStream(to)) {
+            byte[] buf = new byte[1 << 16];
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                out.write(buf, 0, r);
+            }
+            out.flush();
+            out.getFD().sync();
+        }
+    }
+
+    static void chmod0755(File f) {
+        f.setReadable(true, false);
+        f.setWritable(false, false);
+        f.setExecutable(true, false);
+    }
+
+    private static String mb(long n) {
+        if (n < 0) {
+            return "未知";
+        }
+        if (n < 1024 * 1024) {
+            return I18n.format(Locale.ROOT, "%.0f KB", n / 1024.0);
+        }
+        return I18n.format(Locale.ROOT, "%.1f MB", n / (1024.0 * 1024.0));
+    }
+
+    private static String shorten(String s, int n) {
+        if (s == null) {
+            return "";
+        }
+        s = s.replace('\n', ' ').trim();
+        return s.length() <= n ? s : s.substring(0, n) + "…";
+    }
+
+    // ------------------------------------------------------------------
+    // 全局状态（给界面用）
+    // ------------------------------------------------------------------
+
+    /** 界面轮询这些静态状态，所以下载中重建 Activity 也不会丢进度。 */
+    public static void reset() {
+        running = false;
+        stage = "";
+        done = -1;
+        total = -1;
+        error = "";
+    }
+
+    public static void markRunning(String what) {
+        running = true;
+        stage = what;
+        done = -1;
+        total = -1;
+        error = "";
+    }
+
+    public static void markFailed(String why) {
+        running = false;
+        error = why == null ? "" : why;
+    }
+
+    public static void markDone() {
+        running = false;
+    }
+
+    static void setStage(String s) {
+        stage = s;
+    }
+
+    static void setProgress(long d, long t) {
+        done = d;
+        total = t;
+    }
+}

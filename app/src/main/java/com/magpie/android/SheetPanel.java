@@ -1,0 +1,130 @@
+package com.magpie.android;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+/**
+ * 统一的底部面板（Sheet）——所有二级弹窗都走这里。
+ *
+ * <p>为什么要有它：以前各处直接 {@code new AlertDialog.Builder()}，出来是系统白色方框、
+ * 直角、居中悬浮，跟 App 的整体观感完全不搭。这个工具做成和「菜单」同一套：
+ * 贴底、顶部大圆角、拖拽条、底部预留导航栏高度、内容可滚动。
+ *
+ * <p>用法：
+ * <pre>
+ *   Dialog d = SheetPanel.show(act, ui, "标题", "副标题", (list, dlg) -&gt; {
+ *       list.addView(ui.text("内容", Ui.SP_BODY_LG, M3.ON_SURFACE, false));
+ *   });
+ * </pre>
+ */
+final class SheetPanel {
+
+    interface Body {
+        void build(LinearLayout list, Dialog dlg);
+    }
+
+    private SheetPanel() {
+    }
+
+    static Dialog show(Activity act, Ui ui, String title, String subtitle, Body body) {
+        Dialog dlg = new Dialog(act, R.style.Theme_Magpie_Sheet);
+
+        LinearLayout root = new LinearLayout(act);
+        root.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(ui.pageBg());
+        float r = ui.dp(28);
+        bg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        root.setBackground(bg);
+        root.setPadding(ui.dp(16), ui.dp(12), ui.dp(16),
+                ui.dp(16) + MainActivity.barHeightOf(act, "navigation_bar_height"));
+
+        // 拖拽条：整条可点，点一下关闭统一面板
+        android.widget.FrameLayout handleWrap = new android.widget.FrameLayout(act);
+        LinearLayout.LayoutParams hwlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ui.dp(44));
+        View handle = new View(act);
+        handle.setBackground(ui.round(ui.col(M3.OUTLINE_VARIANT), 2));
+        android.widget.FrameLayout.LayoutParams hlp =
+                new android.widget.FrameLayout.LayoutParams(ui.dp(32), ui.dp(4));
+        hlp.gravity = Gravity.CENTER;
+        handleWrap.addView(handle, hlp);
+        handleWrap.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+            }
+        });
+        root.addView(handleWrap);
+
+        if (title != null && !title.isEmpty()) {
+            TextView t = ui.text(title, Ui.SP_SUBTITLE, M3.ON_SURFACE, true);
+            t.setPadding(ui.dp(4), 0, 0, ui.dp(4));
+            root.addView(t);
+        }
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView s = ui.text(subtitle, Ui.SP_BODY, M3.ON_SURFACE_VARIANT, false);
+            s.setLineSpacing(ui.dp(2), 1f);
+            s.setPadding(ui.dp(4), 0, 0, ui.dp(12));
+            root.addView(s);
+        }
+
+        ScrollView scroll = new ScrollView(act);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(act);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        try {
+            body.build(list, dlg);
+        } catch (Throwable t) {
+            AppTrace.add("ui", "sheet !! " + t.getClass().getSimpleName());
+        }
+
+        // 弹层里的按钮同样要按压反馈 —— 它们不走 NativePage，
+        // 页面那层的 autoPressScale 覆盖不到。
+        ui.autoPressScale(root);
+        Ui.enableSwipeToDismiss(dlg, root, handleWrap);
+
+        dlg.setContentView(root);
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            w.setGravity(Gravity.BOTTOM);
+            // 沉浸必需：系统会在透明的状态栏/导航条底下垫一层「对比度遮罩」，
+            // 浅色弹层上显成一条黑边。系统栏区域由身后的 Activity 绘制，
+            // 不关掉这层遮罩，弹层自己的底色再白也透不出来。
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                w.setStatusBarContrastEnforced(false);
+                w.setNavigationBarContrastEnforced(false);
+            }
+            // 高度自适应：内容少时按内容高度（WRAP_CONTENT），
+            // 超过屏幕 88% 才限制为 88% 并滚动。
+            int hp = Ui.windowHeightPx(act);
+            int maxH = (int) (hp * 0.88f);
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            final int maxHeight = maxH;
+            root.post(() -> {
+                if (dlg.isShowing() && root.getHeight() > maxHeight) {
+                    Window ww = dlg.getWindow();
+                    if (ww != null) {
+                        ww.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight);
+                    }
+                }
+            });
+        }
+        dlg.show();
+        return dlg;
+    }
+}

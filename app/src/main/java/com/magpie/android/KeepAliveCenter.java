@@ -1,0 +1,898 @@
+package com.magpie.android;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.os.Build;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.EditText;
+
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * 「后台保活中心」：把保活相关的东西收在一页里。
+ *
+ * <p>页面结构照搬 All-in（xunianooo/All-in）的保活中心，但每一项都接我们自己的实现：
+ * 静音音频走 {@link SilentAudio}、无障碍通道走 {@link AccessibilityKeepAlive}、
+ * 悬浮球走 {@link FloatingBall}、自检走 {@link GatewayService}、15 分钟巡检走 {@link AutoRevive}、
+ * Root 三档走 {@link KeepAliveRoot}。
+ */
+final class KeepAliveCenter {
+
+    private KeepAliveCenter() {
+    }
+
+    static void show(final Activity act, final Ui ui, final MenuSheet.Host host) {
+        final Dialog dialog = new Dialog(act, R.style.Theme_Magpie_Sheet);
+        LinearLayout root = ui.column();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(ui.pageBg());
+        root.setBackground(bg);
+        root.setPadding(ui.dp(16), ui.dp(12), ui.dp(16),
+                ui.dp(16) + MainActivity.barHeightOf(act, "navigation_bar_height"));
+
+        // ---- 顶栏 ----
+        LinearLayout bar = ui.row();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(0, ui.dp(2), 0, ui.dp(8));
+        android.widget.ImageView back = ui.icon(R.drawable.ic_chevron_right, M3.ON_SURFACE, 20);
+        back.setRotation(180f);
+        LinearLayout backHit = ui.row();
+        backHit.setGravity(Gravity.CENTER);
+        backHit.setPadding(ui.dp(4), ui.dp(8), ui.dp(12), ui.dp(8));
+        backHit.setClickable(true);
+        backHit.setFocusable(true);
+        backHit.addView(back, new LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)));
+        backHit.setOnClickListener(v -> {
+            dialog.dismiss();
+            if (host != null) {
+                MenuAllSheet.show(act, ui, host);
+            }
+        });
+        bar.addView(backHit);
+        TextView title = ui.text("后台保活中心", Ui.SP_SUBTITLE, M3.ON_SURFACE, true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.leftMargin = ui.dp(4);
+        bar.addView(title, tlp);
+
+        final TextView selfCheck = ui.text("立即自检", Ui.SP_BODY, M3.ON_PRIMARY, true);
+        selfCheck.setGravity(Gravity.CENTER);
+        selfCheck.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8));
+        selfCheck.setBackground(ui.round(ui.col(M3.PRIMARY), 999));
+        selfCheck.setClickable(true);
+        bar.addView(selfCheck);
+        root.addView(bar);
+
+        ScrollView scroll = new ScrollView(act);
+        scroll.setVerticalScrollBarEnabled(false);
+        final LinearLayout list = ui.column();
+        scroll.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ---- Hero ----
+        LinearLayout hero = ui.column();
+        hero.setBackground(ui.card(20));
+        hero.setPadding(ui.dp(20), ui.dp(16), ui.dp(20), ui.dp(16));
+        hero.addView(ui.text("KEEP-ALIVE CENTER", Ui.SP_TINY, M3.PRIMARY, true));
+        TextView h1 = ui.text("让网关在后台活下来", Ui.SP_SUBTITLE, M3.ON_SURFACE, true);
+        LinearLayout.LayoutParams h1lp = ui.matchWrap(4);
+        h1lp.topMargin = ui.dp(8);
+        hero.addView(h1, h1lp);
+        TextView h2 = ui.text("系统权限或省电策略没放行时，切出前台就容易断连。下面按「能不能自动查」"
+                + "分开列，查不到的给路径让你手动确认。", Ui.SP_BODY, M3.ON_SURFACE_VARIANT, false);
+        h2.setLineSpacing(ui.dp(2), 1f);
+        hero.addView(h2, ui.matchWrap(12));
+
+        LinearLayout stats = ui.row();
+        stats.addView(statCell(act, ui, "异常停滞",
+                Prefs.runAbnormalLog(act).isEmpty() ? "0 次"
+                        : Prefs.runAbnormalLog(act).split("\n").length + " 次", "累计"), statLp(ui, 8));
+        stats.addView(statCell(act, ui, "唤醒锁",
+                SilentAudio.isRunning() ? "音频保活" : "按需", "策略"), statLp(ui, 8));
+        stats.addView(statCell(act, ui, "健康探测",
+                Prefs.kaLastProbeAt(act) == 0 ? "未测"
+                        : (Prefs.kaLastProbeOk(act) ? "HTTP 200" : "失败"), "最近"), statLp(ui, 0));
+        hero.addView(stats, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        addFull(list, hero);
+
+        // ---- ADB 脚本守护（无线调试，不依赖 Shizuku）----
+        list.addView(sectionTitle(act, ui, "ADB 脚本守护（无线调试）", "免 Shizuku"));
+        addFull(list, adbCard(act, ui));
+
+        // ---- Shizuku / ADB 保活 ----
+        list.addView(sectionTitle(act, ui, "Shizuku 保活（ADB 权限）", "免 root"));
+        addFull(list, shizukuCard(act, ui));
+
+
+        // ---- 保活策略实验室（原 PowerLab 直接并进来，不再单独开一页）----
+        list.addView(sectionTitle(act, ui, "保活策略实验室", "按需开启"));
+        PowerLab.buildInto(act, ui, list);
+
+        // ---- 桌面悬浮球（实验室里没有，单独留一格）----
+        list.addView(sectionTitle(act, ui, "桌面悬浮球", "实验"));
+        LinearLayout ch = card(act, ui);
+        ch.addView(switchRow(act, ui,
+                "桌面悬浮球",
+                "保留桌面悬浮身份，适合极限后台管控机型；无悬浮窗权限时会引导授权",
+                Prefs.ballEnabled(act),
+                on -> {
+                    Prefs.setBallEnabled(act, on);
+                    if (on && !FloatingBall.canDraw(act)) {
+                        FloatingBall.requestPermission(act);
+                    }
+                    try {
+                        FloatingBall.sync(act);
+                    } catch (Throwable ignored) {
+                    }
+                }));
+        addFull(list, ch);
+
+        // ---- 掉线提示 ----
+        list.addView(sectionTitle(act, ui, "掉线提示", "可关"));
+        LinearLayout tipCard = card(act, ui);
+        tipCard.addView(switchRow(act, ui,
+                "网关掉线时弹窗提醒",
+                "网关被系统清掉、或回到前台发现没在运行时会弹一次。关掉后不再提醒；开着时点「知道了」也会当天不再弹",
+                Prefs.keepAliveTipOn(act),
+                on -> Prefs.setKeepAliveTipOn(act, on)));
+        addFull(list, tipCard);
+
+        // ---- Root 完全保活 ----
+        list.addView(sectionTitle(act, ui, "Root 完全保活", "可选 · 需 root"));
+        LinearLayout rc = card(act, ui);
+        final TextView rootState = ui.text("未检测", Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        rootState.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(2));
+        rc.addView(rootState);
+        rc.addView(actionRow(act, ui,
+                "档位 A · 系统级白名单",
+                "Doze 白名单 + AppOps 后台全放行 + 待机分桶拉高 · 零常驻零额外耗电",
+                "应用", v -> {
+                    toast(act, "正在应用…");
+                    KeepAliveRoot.applyWhitelist(act, (ok, msg) ->
+                            act.runOnUiThread(() -> {
+                                if (alive(act)) {
+                                    toast(act, ok ? "已应用白名单" : "执行失败：" + msg);
+                                }
+                            }));
+                }));
+        rc.addView(divider(act, ui));
+        rc.addView(actionRow(act, ui,
+                "档位 B · 独立守护进程",
+                "需 Root。脱离 App 独立运行，每 20 秒检查一次（有持续唤醒耗电）；用户主动停止后不拉起",
+                KeepAliveRoot.watcherRunning(act) ? "停止守护" : "启动守护", v -> {
+                    final Runnable reopen = () -> {
+                        dialog.dismiss();
+                        // 心跳文件可能有延迟，稍等一下再重建，否则按钮文字还是旧的
+                        act.getWindow().getDecorView().postDelayed(
+                                () -> KeepAliveCenter.show(act, ui, host), 400);
+                    };
+                    if (KeepAliveRoot.watcherRunning(act)) {
+                        KeepAliveRoot.stopWatcher(act, (ok, msg) -> act.runOnUiThread(() -> {
+                            if (alive(act)) {
+                                toast(act, msg);
+                                reopen.run();   // 重建页面，按钮文字跟着变
+                            }
+                        }));
+                    } else {
+                        toast(act, "正在启动…");
+                        KeepAliveRoot.startWatcher(act, (ok, msg) -> act.runOnUiThread(() -> {
+                            if (alive(act)) {
+                                toast(act, msg);
+                                reopen.run();
+                            }
+                        }));
+                    }
+                }));
+        rc.addView(actionRow(act, ui,
+                "检测 Root", "点一下看当前是否有 root 授权", "检测", v ->
+                        KeepAliveRoot.detectAsync(act, name -> act.runOnUiThread(() ->
+                                rootState.setText(I18n.t(name.isEmpty() ? "未检测到 root（或未授权）"
+                                        : "已检测到 root：" + name))))));
+        addFull(list, rc);
+
+        // ---- 系统权限与限制实测 ----
+        list.addView(sectionTitle(act, ui, "系统权限与限制实测", "自动读取"));
+        LinearLayout pc = card(act, ui);
+        List<RunConditions.Check> checks = RunConditions.checks(act);
+        boolean first = true;
+        for (RunConditions.Check c : checks) {
+            if (!first) {
+                pc.addView(divider(act, ui));
+            }
+            first = false;
+            pc.addView(permRow(act, ui, c));
+        }
+        // 精确闹钟
+        boolean exact = canScheduleExact(act);
+        pc.addView(divider(act, ui));
+        RunConditions.Check ex = new RunConditions.Check("精确闹钟权限（定时拉活）",
+                exact ? RunConditions.OK : RunConditions.WARN,
+                exact ? "已授权，定时自检能按点跑" : "未授权时 Android 12+ 会大幅推迟后台定时自检");
+        if (!exact && Build.VERSION.SDK_INT >= 31) {
+            try {
+                // 编译目标是 android-30，常量与 API 用字面量 / 反射，避免编译期找不到
+                ex.action = new Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM",
+                        android.net.Uri.parse("package:" + act.getPackageName()))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ex.actionLabel = "去授权";
+            } catch (Throwable ignored) {
+            }
+        }
+        pc.addView(permRow(act, ui, ex));
+        // 后台流量
+        RunConditions.Check data = new RunConditions.Check("后台流量权限",
+                backgroundDataAllowed(act) ? RunConditions.OK : RunConditions.WARN,
+                backgroundDataAllowed(act) ? "允许后台正常联网"
+                        : "系统限制了后台流量，息屏后网关连不上上游");
+        pc.addView(divider(act, ui));
+        pc.addView(permRow(act, ui, data));
+        addFull(list, pc);
+
+        // ---- 本地网关服务状态 ----
+        list.addView(sectionTitle(act, ui, "本地网关服务状态", "实时"));
+        LinearLayout sc = card(act, ui);
+        sc.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12));
+        TextView st = ui.text(gatewayStatusText(act), 12, M3.ON_SURFACE_VARIANT, false);
+        st.setLineSpacing(ui.dp(4), 1f);
+        sc.addView(st);
+        LinearLayout gwBtns = ui.row();
+        gwBtns.setGravity(Gravity.CENTER_VERTICAL);
+        gwBtns.setPadding(0, ui.dp(10), 0, ui.dp(2));
+        TextView btnStart = ui.pill("启动网关", M3.PRIMARY, M3.ON_PRIMARY);
+        btnStart.setPadding(ui.dp(18), ui.dp(8), ui.dp(18), ui.dp(8));
+        btnStart.setOnClickListener(v -> {
+            GatewayService.startUser(act);
+            NativeHome.notifyGatewayStartRequestedFromOutside();
+            st.postDelayed(() -> st.setText(gatewayStatusText(act)), 1500);
+            toast(act, "已请求启动网关");
+        });
+        gwBtns.addView(btnStart, ui.wrap());
+        TextView btnStop = ui.pill("主动停止", M3.SURFACE_CONTAINER_HIGH, M3.ON_SURFACE);
+        btnStop.setPadding(ui.dp(18), ui.dp(8), ui.dp(18), ui.dp(8));
+        btnStop.setOnClickListener(v -> {
+            GatewayService.stop(act);
+            st.setText(gatewayStatusText(act));
+            toast(act, "已主动停止：闹钟、开机与守护均不会再自动拉起");
+        });
+        LinearLayout.LayoutParams bslp = ui.wrap();
+        bslp.leftMargin = ui.dp(10);
+        gwBtns.addView(btnStop, bslp);
+        sc.addView(gwBtns);
+        addFull(list, sc);
+
+        TextView note = ui.text("说明：自检成功只代表「这一刻」网关可用，不保证系统之后不冻结它。"
+                + "建议在下方「系统权限与限制实测」中按机型放行电池优化、自启动与后台联网。", Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        note.setLineSpacing(ui.dp(2), 1f);
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.setMargins(ui.dp(8), ui.dp(12), ui.dp(8), ui.dp(8));
+        list.addView(note, nlp);
+
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // 立即自检
+        selfCheck.setOnClickListener(v -> {
+            selfCheck.setText(I18n.t("自检中…"));
+            new Thread(() -> {
+                boolean ok;
+                try {
+                    ok = GatewayService.gatewayIsOursPublic(act, GatewayService.webPort(act));
+                } catch (Throwable t) {
+                    ok = false;
+                }
+                final boolean okf = ok;
+                Prefs.setKaProbe(act, okf);
+                act.runOnUiThread(() -> {
+                    if (act.isFinishing() || (Build.VERSION.SDK_INT >= 17 && act.isDestroyed())) {
+                        return;
+                    }
+                    selfCheck.setText(I18n.t("立即自检"));
+                    toast(act, okf ? "网关正常（HTTP 200）" : "网关无响应，去「重启网关」试试");
+                    st.setText(I18n.t(gatewayStatusText(act)));
+                });
+            }).start();
+        });
+
+        dialog.setOnKeyListener((d, keyCode, event) -> {
+            if (keyCode != android.view.KeyEvent.KEYCODE_BACK) {
+                return false;
+            }
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                d.dismiss();
+                if (host != null) {
+                    MenuAllSheet.show(act, ui, host);
+                }
+            }
+            return true;
+        });
+
+        dialog.setContentView(root);
+        Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            w.setGravity(Gravity.BOTTOM);
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        Ui.clearSystemBarContrast(dialog.getWindow());
+        dialog.show();
+    }
+
+    // ------------------------------------------------------------------
+    // 组件
+    // ------------------------------------------------------------------
+
+    private static LinearLayout adbCard(final Activity act, final Ui ui) {
+        LinearLayout c = card(act, ui);
+        final TextView status = ui.text("读取无线调试与守护状态…", Ui.SP_CAPTION,
+                M3.ON_SURFACE_VARIANT, false);
+        status.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(10));
+        status.setLineSpacing(ui.dp(2), 1f);
+        c.addView(status);
+
+        final TextView result = ui.text("", Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        result.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(8));
+        result.setLineSpacing(ui.dp(2), 1f);
+        c.addView(result);
+
+        final Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> new Thread(() -> {
+            final ShizukuKeepAlive.Status s =
+                    ShizukuKeepAlive.query(act, ShizukuKeepAlive.ADB);
+            act.runOnUiThread(() -> {
+                if (alive(act)) {
+                    status.setText(I18n.t(s.summary()));
+                }
+            });
+        }, "上游服务-adb-status").start();
+
+        final Runnable[] openPair = new Runnable[1];
+        openPair[0] = () -> showAdbPairDialog(act, ui, () -> refresh[0].run());
+
+        c.addView(divider(act, ui));
+        c.addView(actionRow(act, ui, "无线调试授权",
+                "打开开发者选项 → 无线调试，配对后输入配对端口和 6 位配对码；无需安装 Shizuku",
+                "授权", v -> openPair[0].run()));
+        c.addView(divider(act, ui));
+        c.addView(actionRow(act, ui, "开启 ADB 保活",
+                "应用后台策略并启动 shell 守护脚本（每 30 秒检查 GatewayService，不在时尝试拉起）",
+                "开启", v -> {
+                    if (!AdbShellManager.isConnected()) {
+                        toast(act, "请先完成无线调试授权");
+                        openPair[0].run();
+                        return;
+                    }
+                    toast(act, "正在应用 ADB 保活…");
+                    new Thread(() -> {
+                        final ShizukuKeepAlive.OpResult r =
+                                ShizukuKeepAlive.startAll(act, ShizukuKeepAlive.ADB);
+                        act.runOnUiThread(() -> {
+                            if (!alive(act)) {
+                                return;
+                            }
+                            result.setText(I18n.t(r.report));
+                            toast(act, r.failCount == 0
+                                    ? "ADB 保活已开启"
+                                    : "部分完成（" + r.failCount + " 项失败）");
+                            refresh[0].run();
+                        });
+                    }, "上游服务-adb-apply").start();
+                }));
+        c.addView(divider(act, ui));
+        c.addView(actionRow(act, ui, "关闭并撤销",
+                "停止守护脚本并尽量恢复原始后台设置；全局 phantom 进程限制 / 缓存冻结一并还原",
+                "关闭", v -> {
+                    if (!AdbShellManager.isConnected()) {
+                        toast(act, "请先连接无线调试");
+                        openPair[0].run();
+                        return;
+                    }
+                    toast(act, "正在停止并撤销…");
+                    new Thread(() -> {
+                        final ShizukuKeepAlive.OpResult r =
+                                ShizukuKeepAlive.stopAll(act, ShizukuKeepAlive.ADB);
+                        act.runOnUiThread(() -> {
+                            if (!alive(act)) {
+                                return;
+                            }
+                            result.setText(I18n.t(r.report));
+                            toast(act, r.failCount == 0 ? "已关闭并撤销" : "已执行，部分命令失败");
+                            refresh[0].run();
+                        });
+                    }, "上游服务-adb-stop").start();
+                }));
+
+        TextView warn = ui.text(
+                "无线调试需要 Android 11+。手机重启后无线调试会关闭，需要重新打开并连接（普通 App 不能自动开启）。"
+                        + "同时会关闭全局缓存应用冻结 / phantom 进程限制（影响整机、可能增加耗电），不保证永不被杀。",
+                Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        warn.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(12));
+        warn.setLineSpacing(ui.dp(2), 1f);
+        c.addView(warn);
+
+        refresh[0].run();
+        return c;
+    }
+
+    private static void showAdbPairDialog(final Activity act, final Ui ui, final Runnable onChanged) {
+        final EditText[] pairPortRef = new EditText[1];
+        final EditText[] codeRef = new EditText[1];
+        final EditText[] connectPortRef = new EditText[1];
+        Dlg.show(act, ui, "无线调试授权",
+                "先在开发者选项里打开「无线调试」，点「使用配对码配对设备」查看配对端口和 6 位配对码；"
+                        + "本机配对直接用 127.0.0.1。配对成功后会自动尝试连接无线调试。",
+                body -> {
+                    pairPortRef[0] = addEdit(act, ui, body, "配对端口（配对弹窗里的端口）", true);
+                    codeRef[0] = addEdit(act, ui, body, "配对码（6 位数字）", true);
+                    connectPortRef[0] = addEdit(act, ui, body,
+                            "连接端口（可选，无线调试主页面显示的端口；自动连接失败时用）", true);
+                    TextView open = ui.text("打开开发者选项", Ui.SP_BODY, M3.PRIMARY, true);
+                    open.setPadding(0, ui.dp(8), 0, 0);
+                    open.setOnClickListener(v -> {
+                        try {
+                            act.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+                        } catch (Throwable t) {
+                            toast(act, "打不开开发者选项");
+                        }
+                    });
+                    body.addView(open);
+                },
+                "配对并连接", () -> {
+                    int pairPort = parsePort(pairPortRef[0]);
+                    int connectPort = parsePort(connectPortRef[0]);
+                    String code = codeRef[0] == null ? "" : codeRef[0].getText().toString().trim();
+                    if (pairPort <= 0 || code.isEmpty()) {
+                        toast(act, "请填写配对端口和配对码");
+                        return;
+                    }
+                    toast(act, "正在配对，请稍候…");
+                    new Thread(() -> {
+                        final AdbShellManager.PairResult r =
+                                AdbShellManager.pairAndConnect(act, pairPort, code, connectPort);
+                        act.runOnUiThread(() -> {
+                            if (alive(act)) {
+                                toast(act, r.message);
+                                onChanged.run();
+                            }
+                        });
+                    }, "上游服务-adb-pair").start();
+                },
+                new String[]{"自动连接/按端口连接"}, new Runnable[]{
+                        () -> {
+                            final int cp = parsePort(connectPortRef[0]);
+                            toast(act, cp > 0 ? "正在按端口连接无线调试…" : "正在自动连接无线调试…");
+                            new Thread(() -> {
+                                final AdbShellManager.PairResult r = cp > 0
+                                        ? AdbShellManager.connectPort(act, cp)
+                                        : AdbShellManager.autoConnect(act);
+                                act.runOnUiThread(() -> {
+                                    if (alive(act)) {
+                                        toast(act, r.message);
+                                        onChanged.run();
+                                    }
+                                });
+                            }, "上游服务-adb-connect").start();
+                        }
+                });
+    }
+
+    private static EditText addEdit(Activity act, Ui ui, LinearLayout body, String hint, boolean number) {
+        TextView label = ui.text(hint, Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        label.setPadding(0, ui.dp(8), 0, ui.dp(2));
+        body.addView(label);
+        EditText e = new EditText(act);
+        e.setHint(I18n.t(hint));
+        e.setTextSize(14f);
+        e.setTextColor(ui.col(M3.ON_SURFACE));
+        e.setHintTextColor(ui.col(M3.ON_SURFACE_VARIANT));
+        if (number) {
+            e.setInputType(InputType.TYPE_CLASS_NUMBER);
+        }
+        e.setSingleLine(true);
+        body.addView(e);
+        return e;
+    }
+
+    private static int parsePort(EditText e) {
+        if (e == null) {
+            return -1;
+        }
+        try {
+            int p = Integer.parseInt(e.getText().toString().trim());
+            return p > 0 && p <= 65535 ? p : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static LinearLayout shizukuCard(final Activity act, final Ui ui) {
+        LinearLayout c = card(act, ui);
+        final TextView status = ui.text("读取 Shizuku 状态…", Ui.SP_CAPTION,
+                M3.ON_SURFACE_VARIANT, false);
+        status.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(10));
+        status.setLineSpacing(ui.dp(2), 1f);
+        c.addView(status);
+
+        final TextView result = ui.text("", Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        result.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(8));
+        result.setLineSpacing(ui.dp(2), 1f);
+        c.addView(result);
+
+        final Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> new Thread(() -> {
+            final ShizukuKeepAlive.Status s = ShizukuKeepAlive.query(act);
+            act.runOnUiThread(() -> {
+                if (alive(act)) {
+                    status.setText(I18n.t(s.summary()));
+                }
+            });
+        }, "上游服务-shizuku-status").start();
+
+        c.addView(divider(act, ui));
+        c.addView(actionRow(act, ui, "Shizuku 授权",
+                "先安装并启动 Shizuku；授权后通常以 ADB shell（uid 2000）身份执行，部分命令可能被系统拒绝",
+                "授权/打开", v -> {
+                    if (!ShizukuShell.available()) {
+                        toast(act, "Shizuku 未运行，先安装并启动 Shizuku");
+                        ShizukuShell.openApp(act);
+                        return;
+                    }
+                    if (ShizukuShell.granted()) {
+                        toast(act, "Shizuku 已授权：" + ShizukuShell.describe());
+                        refresh[0].run();
+                        return;
+                    }
+                    ShizukuShell.request(act, granted -> act.runOnUiThread(() -> {
+                        toast(act, granted ? "Shizuku 已授权" : "Shizuku 授权被拒绝");
+                        refresh[0].run();
+                    }));
+                }));
+        c.addView(divider(act, ui));
+        c.addView(actionRow(act, ui, "开启 Shizuku 保活",
+                "应用 Doze / AppOps / 待机桶等后台策略，并启动 shell 守护脚本（每 30 秒检查并尝试拉起网关）",
+                "开启", v -> {
+                    if (!ShizukuShell.available()) {
+                        toast(act, "Shizuku 未运行，先安装并启动 Shizuku");
+                        ShizukuShell.openApp(act);
+                        return;
+                    }
+                    final Runnable doStart = () -> {
+                        toast(act, "正在应用 Shizuku 保活…");
+                        new Thread(() -> {
+                            final ShizukuKeepAlive.OpResult r = ShizukuKeepAlive.startAll(act);
+                            act.runOnUiThread(() -> {
+                                if (!alive(act)) {
+                                    return;
+                                }
+                                result.setText(I18n.t(r.report));
+                                toast(act, r.failCount == 0
+                                        ? "Shizuku 保活已开启"
+                                        : "部分完成（" + r.failCount + " 项失败，见下方结果）");
+                                refresh[0].run();
+                            });
+                        }, "上游服务-shizuku-apply").start();
+                    };
+                    if (ShizukuShell.granted()) {
+                        doStart.run();
+                    } else {
+                        ShizukuShell.request(act, granted -> act.runOnUiThread(() -> {
+                            if (granted) {
+                                doStart.run();
+                            } else {
+                                toast(act, "需要先授权 Shizuku");
+                            }
+                        }));
+                    }
+                }));
+        c.addView(divider(act, ui));
+        c.addView(actionRow(act, ui, "关闭并撤销",
+                "停止守护脚本并尽量恢复原始后台设置；全局 phantom 进程限制 / 缓存冻结会一并还原",
+                "关闭", v -> {
+                    toast(act, "正在停止并撤销…");
+                    new Thread(() -> {
+                        final ShizukuKeepAlive.OpResult r = ShizukuKeepAlive.stopAll(act);
+                        act.runOnUiThread(() -> {
+                            if (!alive(act)) {
+                                return;
+                            }
+                            result.setText(I18n.t(r.report));
+                            toast(act, r.failCount == 0 ? "已关闭并撤销" : "已执行，部分命令失败");
+                            refresh[0].run();
+                        });
+                    }, "上游服务-shizuku-stop").start();
+                }));
+
+        TextView warn = ui.text(
+                "注意：会通过 Shizuku（ADB 权限）修改系统后台策略，并关闭全局缓存应用冻结 / phantom 进程限制（影响整机，可能增加耗电）；"
+                        + "不是不会被杀的保证。Shizuku 停止或手机重启后守护脚本也会停止，需要重新开启。",
+                Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        warn.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(12));
+        warn.setLineSpacing(ui.dp(2), 1f);
+        c.addView(warn);
+
+        refresh[0].run();
+        return c;
+    }
+
+    interface OnToggle {
+        void on(boolean checked);
+    }
+
+    private static View sectionTitle(Activity act, Ui ui, String text, String tail) {
+        LinearLayout row = ui.row();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(ui.dp(8), ui.dp(16), ui.dp(8), ui.dp(8));
+        TextView t = ui.text(text, Ui.SP_BODY_LG, M3.ON_SURFACE, true);
+        row.addView(t, ui.weight(1));
+        if (tail != null) {
+            TextView p = ui.text(tail, Ui.SP_TINY, M3.ON_SURFACE_VARIANT, false);
+            row.addView(p);
+        }
+        LinearLayout wrap = ui.column();
+        wrap.addView(row, lp);
+        return wrap;
+    }
+
+    private static void addFull(LinearLayout parent, View v) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) (parent.getResources().getDisplayMetrics().density * 6);
+        parent.addView(v, lp);
+    }
+
+    private static LinearLayout card(Activity act, Ui ui) {
+        LinearLayout c = ui.column();
+        c.setBackground(ui.card(18));
+        return c;
+    }
+
+    /** 统计格：等分宽度 + 右侧间距（最后一个传 0）。 */
+    private static LinearLayout.LayoutParams statLp(Ui ui, int rightMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.rightMargin = ui.dp(rightMarginDp);
+        return lp;
+    }
+
+    private static View statCell(Activity act, Ui ui, String label, String value, String caption) {
+        LinearLayout box = ui.column();
+        box.setBackground(ui.round(ui.col(M3.SURFACE_CONTAINER_LOWEST), 14));
+        box.setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12));
+        // 宽度/权重由调用方 addView 时的 LayoutParams 决定，这里不再自设（会被覆盖）
+        box.addView(ui.text(value, Ui.SP_SUBTITLE, M3.ON_SURFACE, true));
+        TextView l = ui.text(label, Ui.SP_TINY, M3.ON_SURFACE_VARIANT, false);
+        l.setLayoutParams(ui.matchWrap(1));
+        box.addView(l);
+        return box;
+    }
+
+    private static View switchRow(Activity act, Ui ui, String title, String desc,
+                                  boolean checked, final OnToggle cb) {
+        LinearLayout row = ui.row();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12));
+        LinearLayout texts = ui.column();
+        row.addView(texts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        texts.addView(ui.text(title, Ui.SP_BODY_LG, M3.ON_SURFACE, false));
+        TextView d = ui.text(desc, Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        d.setLineSpacing(ui.dp(1.5f), 1f);
+        d.setLayoutParams(ui.matchWrap(2));
+        texts.addView(d);
+
+        Toggle sw = ui.toggle(false);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener((b, v) -> cb.on(v));
+        row.addView(sw, ui.wrap());
+        return row;
+    }
+
+    private static View actionRow(Activity act, Ui ui, String title, String desc,
+                                  String label, View.OnClickListener onClick) {
+        LinearLayout row = ui.row();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12));
+        LinearLayout texts = ui.column();
+        row.addView(texts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        texts.addView(ui.text(title, Ui.SP_BODY_LG, M3.ON_SURFACE, false));
+        TextView d = ui.text(desc, Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        d.setLineSpacing(ui.dp(1.5f), 1f);
+        d.setLayoutParams(ui.matchWrap(2));
+        texts.addView(d);
+
+        TextView btn = ui.text(label, Ui.SP_BODY, M3.ON_PRIMARY, true);
+        btn.setGravity(Gravity.CENTER);
+        btn.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8));
+        btn.setBackground(ui.round(ui.col(M3.PRIMARY), 999));
+        btn.setClickable(true);
+        btn.setOnClickListener(onClick);
+        LinearLayout.LayoutParams blp = ui.wrap();
+        blp.leftMargin = ui.dp(8);
+        row.addView(btn, blp);
+        return row;
+    }
+
+    private static View permRow(Activity act, Ui ui, final RunConditions.Check c) {
+        LinearLayout row = ui.row();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(ui.dp(16), ui.dp(12), ui.dp(12), ui.dp(12));
+
+        int color = c.state == RunConditions.OK ? M3.TERTIARY
+                : c.state == RunConditions.WARN ? M3.ERROR : M3.OUTLINE_VARIANT;
+        View dot = new View(act);
+        dot.setBackground(ui.round(ui.col(color), 999));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ui.dp(8), ui.dp(8));
+        dlp.rightMargin = ui.dp(12);
+        dlp.gravity = Gravity.CENTER_VERTICAL;
+        row.addView(dot, dlp);
+
+        LinearLayout texts = ui.column();
+        row.addView(texts, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        texts.addView(ui.text(c.name, Ui.SP_BODY_LG, M3.ON_SURFACE, false));
+        TextView hint = ui.text(c.hint, Ui.SP_CAPTION, M3.ON_SURFACE_VARIANT, false);
+        hint.setLineSpacing(ui.dp(1.5f), 1f);
+        hint.setLayoutParams(ui.matchWrap(1));
+        texts.addView(hint);
+
+        if (c.action != null || c.kind != null) {
+            TextView go = ui.text(c.actionLabel == null ? "去设置" : c.actionLabel,
+                    Ui.SP_BODY, M3.PRIMARY, true);
+            go.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
+            go.setOnClickListener(v -> {
+                RunConditions.openCheck(act, c);
+            });
+            LinearLayout.LayoutParams glp = ui.wrap();
+            glp.leftMargin = ui.dp(8);
+            row.addView(go, glp);
+        }
+        return row;
+    }
+
+    private static View divider(Activity act, Ui ui) {
+        View line = new View(act);
+        line.setBackgroundColor(ui.col(M3.OUTLINE_VARIANT));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, ui.dp(1)));
+        lp.leftMargin = ui.dp(16);
+        line.setLayoutParams(lp);
+        return line;
+    }
+
+    // ------------------------------------------------------------------
+    // 工具
+    // ------------------------------------------------------------------
+
+    static boolean canScheduleExact(Context ctx) {
+        if (Build.VERSION.SDK_INT < 31) {
+            return true;
+        }
+        try {
+            android.app.AlarmManager am =
+                    (android.app.AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) {
+                return false;
+            }
+            java.lang.reflect.Method m = android.app.AlarmManager.class
+                    .getMethod("canScheduleExactAlarms");
+            return Boolean.TRUE.equals(m.invoke(am));
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static boolean backgroundDataAllowed(Context ctx) {
+        try {
+            if (Build.VERSION.SDK_INT < 24) {
+                return true;
+            }
+            ConnectivityManager cm =
+                    (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            return cm == null
+                    || cm.getRestrictBackgroundStatus()
+                    != ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    static boolean accessibilityEnabled(Context ctx) {
+        try {
+            int enabled = Settings.Secure.getInt(ctx.getContentResolver(),
+                    Settings.Secure.ACCESSIBILITY_ENABLED, 0);
+            if (enabled != 1) {
+                return false;
+            }
+            String flat = Settings.Secure.getString(ctx.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (flat == null || flat.trim().isEmpty()) {
+                return false;
+            }
+            ComponentName target = new ComponentName(ctx, AccessibilityKeepAlive.class);
+            String full = target.flattenToString();
+            String shortName = target.flattenToShortString();
+            TextUtils.SimpleStringSplitter sp = new TextUtils.SimpleStringSplitter(':');
+            sp.setString(flat);
+            while (sp.hasNext()) {
+                String e = sp.next();
+                if (full.equalsIgnoreCase(e) || shortName.equalsIgnoreCase(e)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void openAccessibilitySettings(Activity act) {
+        try {
+            act.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            toast(act, "找到 magpie 的「无障碍防冻结」并开启");
+        } catch (Throwable t) {
+            toast(act, "打不开无障碍设置，请手动进 设置 → 无障碍");
+        }
+    }
+
+    static String gatewayStatusText(Context ctx) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("服务运行：").append(GatewayService.isAlive() ? "是" : "否");
+        sb.append(" · 就绪：").append(GatewayService.isReady() ? "是" : "否");
+        if (GatewayService.isStarting()) {
+            sb.append(" · 启动中");
+        }
+        sb.append('\n');
+        sb.append("端口：网关 ").append(GatewayService.gatewayPort(ctx))
+                .append(" · 网页 ").append(GatewayService.webPort(ctx)).append('\n');
+        // 配置目录：换包类型时数据会落到不同位置，写出来用户自己能判断。
+        sb.append("配置目录：").append(InstallMismatch.statusLine(ctx)).append('\n');
+        sb.append("重启次数：").append(Prefs.kaRestartCount(ctx)).append('\n');
+        sb.append("常驻唤醒锁：").append(Prefs.holdWakeLock(ctx) ? "持有中（高耗电增强）" : "未持有（默认低功耗）").append('\n');
+        sb.append("停止标记：").append(GatewayService.isUserStopped(ctx) ? "gateway.off 存在（禁止自动拉起）" : "无").append('\n');
+        sb.append(GatewayService.recoverySummary(ctx)).append('\n');
+        sb.append("静音音频：").append(SilentAudio.isRunning()
+                ? (SilentAudio.isYielding() ? "让路中" : "运行中") : "关").append('\n');
+        sb.append("无障碍通道：").append(AccessibilityKeepAlive.isConnected() ? "已连接" : "未连接").append('\n');
+        sb.append("独立守护：").append(KeepAliveRoot.watcherRunning(ctx) ? "运行中" : "未开").append('\n');
+        long at = Prefs.kaLastProbeAt(ctx);
+        if (at > 0) {
+            long sec = Math.max(0, (System.currentTimeMillis() - at) / 1000);
+            sb.append("上次探测：").append(sec).append(" 秒前 · ")
+                    .append(Prefs.kaLastProbeOk(ctx) ? "HTTP 200" : "失败");
+        } else {
+            sb.append("上次探测：未测");
+        }
+        return sb.toString();
+    }
+
+    private static boolean alive(Activity act) {
+        return act != null && !act.isFinishing()
+                && (Build.VERSION.SDK_INT < 17 || !act.isDestroyed());
+    }
+
+    private static void toast(Context ctx, String s) {
+        try {
+            I18n.toast(ctx, s, android.widget.Toast.LENGTH_SHORT).show();
+        } catch (Throwable ignored) {
+        }
+    }
+}
